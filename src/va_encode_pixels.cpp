@@ -211,18 +211,30 @@ bool direct_encode_layout(const EncodeLayout& surface, const EncodeLayout& expec
     return true;
 }
 
+void interleave_chroma(uint8_t* uv, uint32_t pitch, const uint8_t* cb, uint32_t cb_pitch,
+                       const uint8_t* cr, uint32_t cr_pitch, PictureSize size) {
+    for (uint32_t y = 0; y < size.height / 2; ++y) {
+        auto* dst = uv + size_t(y) * pitch;
+        const auto* u = cb + size_t(y) * cb_pitch;
+        const auto* v = cr + size_t(y) * cr_pitch;
+        for (uint32_t x = 0; x < size.width / 2; ++x) {
+            dst[2 * x] = u[x];
+            dst[2 * x + 1] = v[x];
+        }
+    }
+}
+
 void copy_encode_pixels(const EncodeLayout& dst, uint8_t* dst_data,
                         const EncodeLayout& src, const uint8_t* src_data) {
     validate_layout(dst);
     validate_layout(src);
     if (!dst_data || !src_data) throw std::invalid_argument("missing encode pixel storage");
     const auto count = encode_planes(dst.fourcc);
-    if (count != encode_planes(src.fourcc)) {
-        throw std::invalid_argument("cannot copy between NV12 and planar encode formats");
-    }
+    const auto src_count = encode_planes(src.fourcc);
     const auto width = std::min(dst.size.width, src.size.width);
     const auto height = std::min(dst.size.height, src.size.height);
-    for (unsigned i = 0; i < count; ++i) {
+    // On a planar/semiplanar transfer only Y is a straight row copy.
+    for (unsigned i = 0; i < (count == src_count ? count : 1u); ++i) {
         const auto& to = dst.planes[i];
         const auto& from = src.planes[i && dst.fourcc != src.fourcc ? 3 - i : i];
         const auto cols = row_bytes(dst.fourcc, width, i);
@@ -230,6 +242,27 @@ void copy_encode_pixels(const EncodeLayout& dst, uint8_t* dst_data,
         for (uint32_t row = 0; row < rows; ++row) {
             std::memcpy(dst_data + to.offset + size_t(row) * to.pitch,
                         src_data + from.offset + size_t(row) * from.pitch, cols);
+        }
+    }
+    if (count == src_count) return;
+    if (count == 2) {
+        const auto& u = src.planes[src.fourcc == VA_FOURCC_I420 ? 1 : 2];
+        const auto& v = src.planes[src.fourcc == VA_FOURCC_I420 ? 2 : 1];
+        const auto& uv = dst.planes[1];
+        interleave_chroma(dst_data + uv.offset, uv.pitch, src_data + u.offset, u.pitch,
+                          src_data + v.offset, v.pitch, {width, height});
+    } else {
+        const auto& u = dst.planes[dst.fourcc == VA_FOURCC_I420 ? 1 : 2];
+        const auto& v = dst.planes[dst.fourcc == VA_FOURCC_I420 ? 2 : 1];
+        const auto& uv = src.planes[1];
+        for (uint32_t y = 0; y < height / 2; ++y) {
+            const auto* row = src_data + uv.offset + size_t(y) * uv.pitch;
+            auto* cb = dst_data + u.offset + size_t(y) * u.pitch;
+            auto* cr = dst_data + v.offset + size_t(y) * v.pitch;
+            for (uint32_t x = 0; x < width / 2; ++x) {
+                cb[x] = row[2 * x];
+                cr[x] = row[2 * x + 1];
+            }
         }
     }
 }

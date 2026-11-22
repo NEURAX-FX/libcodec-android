@@ -309,6 +309,12 @@ void configure_readback(Component& component, PictureSize size) {
     }
     constexpr uint32_t output_pools = 0x5001081a, output_usage = 0x5200081c, output_pixel = 0xd2001802;
     constexpr uint64_t basic_graphic = 1;
+    // MT6989 libcodec2_mtk_vdec (build 7f44717fbf29b4050c4fd4db2440c541)
+    // lists IMPLEMENTATION_DEFINED, YCBCR_420_888, YV12, RGBA_8888, RGB_565
+    // and optionally P010 for output pixel format. Its internal conversion
+    // table names 0x1000 as NV12, but that is not an advertised C2 choice.
+    // Keep the flexible CPU-readable request; only FrameReader can establish
+    // the actual memory layout from the returned graphic block.
     const auto values = component.configure({make_param(output_pools, basic_graphic),
                                             make_param(output_usage, uint64_t{1}), // CPU_READ
                                             make_param(output_pixel, uint32_t{35})}); // YCBCR_420_888

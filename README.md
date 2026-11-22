@@ -120,9 +120,11 @@ VA 解码限逐行 8-bit 4:2:0，从 IDR 开始：H.264 Constrained Baseline／M
 
 VA-API 不声明 AV1 编解码。原版 [FFmpeg 的 AV1 VA 后端](https://github.com/FFmpeg/FFmpeg/blob/n8.0/libavcodec/vaapi_av1.c) 提交图片参数和 tile 数据，不提供 Codec2 整码流解码所需的原始 OBU 帧头及完整参考刷新信息。AV1 解码走 `c2-decode` 或 `av1_amf` 的原始码流路径；设备没有暴露 AV1 硬编接口。
 
-#### DRM PRIME 零拷贝交付
+#### DRM PRIME 解码面导出
 
-应用先调用 `vaSyncSurface`，再用 `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` 和 `VA_EXPORT_SURFACE_READ_ONLY` 导出，支持 separate 或 composed layers。每次导出都返回 HAL `BASIC_GRAPHIC` 原始像素 DMA-BUF 的一个独立 FD，由调用方关闭。底层为线性 YV12，描述符只用实际 offset 和 pitch 按 I420 的 Y、U、V 顺序引用同一块内存，不拷贝像素。只读是调用约定，不是 FD 的访问控制。只在 `vaGetImage`／`hwdownload` 读回时做 CPU 拷贝。
+应用先调用 `vaSyncSurface`，再用 `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` 和 `VA_EXPORT_SURFACE_READ_ONLY` 导出。未指定像素格式或明确请求 I420 时，驱动用 Y、U、V 的 offset 和 pitch 引用原始线性 YV12 DMA-BUF，不复制像素。
+
+只接受 NV12 的应用应在 `vaCreateSurfaces` 时指定 `VASurfaceAttribPixelFormat = VA_FOURCC_NV12`。对于本机的 YV12 解码帧，驱动保留原始 Y 平面，首次导出时仅把 U、V 交错写入第二块 DMA-BUF；同一帧再次导出不会重复转换。composed 模式给出一个 `DRM_FORMAT_NV12` 图层，separate 模式给出 `R8` 和 `GR88` 两层。导入时按每个平面的 `object_index`、offset 和 pitch 取数据，不要假设 Y 和 UV 共享 FD。每次导出的 FD 均由调用方关闭；只读是调用约定，不是 FD 的访问控制。
 
 FFmpeg 可在上面的命令中加 `-init_hw_device drm=prime:/dev/dri/renderD128 -filter_hw_device prime`，并把过滤链换成 `hwmap=mode=read+direct,format=drm_prime`，把帧交给支持 DRM PRIME 的下游。如需只读 CPU 像素，在后面接 `,hwmap=mode=read+direct,format=yuv420p` 可直接映射该 DMA-BUF，不必先 `hwdownload`；写文件或软件编码仍会读取像素。
 

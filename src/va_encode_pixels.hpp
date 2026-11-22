@@ -25,6 +25,9 @@ EncodeSurface import_encode_surface(PictureSize size, uint32_t requested_fourcc,
 // The caller owns the returned descriptor's FD.
 VADRMPRIMESurfaceDescriptor export_encode_surface(const EncodeSurface& surface, bool separate);
 bool direct_encode_layout(const EncodeLayout& surface, const EncodeLayout& expected);
+// Write visible interleaved CbCr rows without reading or copying luma.
+void interleave_chroma(uint8_t* uv, uint32_t pitch, const uint8_t* cb, uint32_t cb_pitch,
+                       const uint8_t* cr, uint32_t cr_pitch, PictureSize size);
 // Copy the common visible area from the top left, without touching padding.
 // The source and destination storage must not overlap.
 void copy_encode_pixels(const EncodeLayout& dst, uint8_t* dst_data,

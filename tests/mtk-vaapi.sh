@@ -37,7 +37,13 @@ cmp "$work/reference.yuv" "$work/prime.yuv"
 printf '%s\n' 'H.264 High: direct DRM PRIME mapping and download match reference.'
 
 LIBVA_DRIVER_NAME=codec2 LIBVA_DRIVERS_PATH="$driver_path" timeout 45s \
-    "$build/c2-prime-test" "$work/avc.mp4" "$render"
+    "$build/c2-prime-test" "$work/avc.mp4" "$render" i420 "$work/reference.yuv"
+
+# Interleave the software decoder's U/V samples for a byte-exact NV12 oracle.
+ffmpeg -nostdin -v error -xerror -f rawvideo -video_size 162x106 -pixel_format yuv420p \
+    -i "$work/reference.yuv" -c:v rawvideo -threads:v 1 -pix_fmt nv12 -f rawvideo "$work/reference.nv12"
+LIBVA_DRIVER_NAME=codec2 LIBVA_DRIVERS_PATH="$driver_path" timeout 45s \
+    "$build/c2-prime-test" "$work/avc.mp4" "$render" nv12 "$work/reference.nv12"
 
 # HEVC uses a different coded-size alignment. Keep a padded, closed-GOP sample
 # with B pictures to catch lost tail frames and incorrect surface association.

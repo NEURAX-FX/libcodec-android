@@ -14,6 +14,8 @@ extern "C" {
 #include <xf86drm.h>
 
 #include <array>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -46,15 +48,19 @@ struct Export {
     std::array<c2::Fd, 4> fds;
 };
 
-Export export_frame(VADisplay display, VASurfaceID id, uint32_t layers) {
+Export export_frame(VADisplay display, VASurfaceID id, uint32_t layers, bool nv12) {
     Export out;
     va_ok(vaExportSurfaceHandle(display, id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                                 VA_EXPORT_SURFACE_READ_ONLY | layers, &out.desc), "export PRIME surface");
     expect(out.desc.num_objects <= out.fds.size(), "invalid exported object count");
     for (size_t i = 0; i < out.desc.num_objects; ++i) out.fds[i] = c2::Fd(out.desc.objects[i].fd);
-    expect(out.desc.num_objects == 1 && out.desc.fourcc == VA_FOURCC_I420 &&
-           out.desc.objects[0].drm_format_modifier == DRM_FORMAT_MOD_LINEAR, "expected one linear I420 object");
-    expect((fcntl(out.fds[0].get(), F_GETFD) & FD_CLOEXEC) != 0, "export FD lacks CLOEXEC");
+    expect(out.desc.num_objects >= 1 && out.desc.num_objects <= (nv12 ? 2u : 1u) &&
+           out.desc.fourcc == (nv12 ? VA_FOURCC_NV12 : VA_FOURCC_I420), "unexpected PRIME object layout");
+    for (size_t i = 0; i < out.desc.num_objects; ++i) {
+        expect(out.desc.objects[i].drm_format_modifier == DRM_FORMAT_MOD_LINEAR, "nonlinear PRIME object");
+        const int flags = fcntl(out.fds[i].get(), F_GETFD);
+        expect(flags >= 0 && (flags & FD_CLOEXEC), "export FD invalid or lacks CLOEXEC");
+    }
     return out;
 }
 
@@ -79,32 +85,74 @@ void import_gem(int drm, int fd) {
     expect(result == 0 && same_object(fd, roundtrip.get()), "DRM import did not preserve the DMA-BUF");
 }
 
-using Hash = c2::Ref<GChecksum, g_checksum_free>;
-std::string hash_planes(const Export& frame) {
+// Reference frames are tightly packed; exports may have coded-size padding.
+void compare_pixels(const Export& frame, size_t width, size_t height, std::ifstream& reference,
+                    std::vector<char>& row) {
     const auto& desc = frame.desc;
     const auto& layer = desc.layers[0];
-    const auto bytes = desc.objects[0].size;
-    expect(identity(frame.fds[0].get()).st_size == bytes, "wrong PRIME size");
-    c2::CpuView view(frame.fds[0].get(), bytes, false);
-    Hash hash(g_checksum_new(G_CHECKSUM_SHA256));
-    for (size_t plane = 0; plane < 3; ++plane) {
-        const size_t w = desc.width >> (plane != 0), h = desc.height >> (plane != 0);
-        const size_t off = layer.offset[plane], pitch = layer.pitch[plane];
-        expect(w && h && layer.object_index[plane] == 0 && pitch >= w &&
-               off + (h - 1) * pitch + w <= bytes, "PRIME plane exceeds DMA-BUF");
-        for (size_t y = 0; y < h; ++y) g_checksum_update(hash.get(), view.data() + off + y * pitch, w);
+    const bool nv12 = desc.fourcc == VA_FOURCC_NV12;
+    expect(desc.width >= width && desc.height >= height, "PRIME surface smaller than visible frame");
+    row.resize(width);
+    for (size_t plane = 0; plane < layer.num_planes; ++plane) {
+        const size_t w = width >> (plane != 0 && !nv12), h = height >> (plane != 0);
+        const auto index = layer.object_index[plane];
+        expect(index < desc.num_objects, "invalid PRIME object index");
+        const int fd = frame.fds[index].get();
+        const uint64_t bytes = desc.objects[index].size, off = layer.offset[plane], pitch = layer.pitch[plane];
+        expect(identity(fd).st_size == static_cast<off_t>(bytes), "wrong PRIME size");
+        expect(w && h && pitch >= w && off + (h - 1) * pitch + w <= bytes, "PRIME plane exceeds DMA-BUF");
+        c2::CpuView view(fd, bytes, false);
+        for (size_t y = 0; y < h; ++y) {
+            expect(static_cast<bool>(reference.read(row.data(), w)), "truncated software reference");
+            expect(std::memcmp(row.data(), view.data() + off + y * pitch, w) == 0,
+                   plane ? "exported chroma differs from reference" : "exported luma differs from reference");
+        }
+        view.finish();
     }
-    view.finish();
-    return g_checksum_get_string(hash.get());
+}
+
+AVPixelFormat request_format(AVCodecContext* codec, const AVPixelFormat* choices) {
+    for (; *choices != AV_PIX_FMT_NONE; ++choices) {
+        if (*choices != AV_PIX_FMT_VAAPI) continue;
+        AVBufferRef* frames = nullptr;
+        if (avcodec_get_hw_frames_parameters(codec, codec->hw_device_ctx, *choices, &frames) < 0)
+            return AV_PIX_FMT_NONE;
+        auto* ctx = reinterpret_cast<AVHWFramesContext*>(frames->data);
+        auto* pixel = static_cast<VASurfaceAttrib*>(codec->opaque);
+        ctx->sw_format = pixel->value.value.i == VA_FOURCC_NV12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        // get_hw_frames_parameters also sets a VA pixel-format attribute.
+        // Changing sw_format alone leaves the decoder's I420 request in place.
+        auto* va = static_cast<AVVAAPIFramesContext*>(ctx->hwctx);
+        va->attributes = pixel;
+        va->nb_attributes = 1;
+        if (av_hwframe_ctx_init(frames) < 0) {
+            av_buffer_unref(&frames);
+            return AV_PIX_FMT_NONE;
+        }
+        codec->hw_frames_ctx = frames;
+        return *choices;
+    }
+    return AV_PIX_FMT_NONE;
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
-    expect(argc == 3, "usage: c2-prime-test input.mp4 /dev/dri/renderD128");
+    expect(argc == 5, "usage: c2-prime-test input.mp4 render-node i420|nv12 reference.yuv");
+    const bool nv12 = std::strcmp(argv[3], "nv12") == 0;
+    expect(nv12 || std::strcmp(argv[3], "i420") == 0, "unknown requested format");
+    VASurfaceAttrib pixel{};
+    pixel.type = VASurfaceAttribPixelFormat;
+    pixel.flags = VA_SURFACE_ATTRIB_SETTABLE;
+    pixel.value.type = VAGenericValueTypeInteger;
+    pixel.value.value.i = nv12 ? VA_FOURCC_NV12 : VA_FOURCC_I420;
+    std::ifstream reference(argv[4], std::ios::binary);
+    expect(reference.is_open(), "cannot open software reference");
+    std::vector<char> row;
     c2::Fd drm(open(argv[2], O_RDWR | O_CLOEXEC)); // separate GEM namespace from libva
     expect(drm.get() >= 0, "cannot open DRM render node");
-    std::vector<std::pair<Export, std::string>> held;
+    struct Held { Export frame; size_t width, height; };
+    std::vector<Held> held;
     {
         AVFormatContext* in = nullptr;
         av_ok(avformat_open_input(&in, argv[1], nullptr, nullptr), "open fixture");
@@ -121,10 +169,8 @@ int main(int argc, char** argv) try {
         const auto* hw = reinterpret_cast<const AVHWDeviceContext*>(codec->hw_device_ctx->data);
         const auto display = static_cast<const AVVAAPIDeviceContext*>(hw->hwctx)->display;
         codec->thread_count = 1;
-        codec->get_format = [](AVCodecContext*, const AVPixelFormat* p) {
-            for (; *p != AV_PIX_FMT_NONE; ++p) if (*p == AV_PIX_FMT_VAAPI) return *p;
-            return AV_PIX_FMT_NONE;
-        };
+        codec->opaque = &pixel;
+        codec->get_format = request_format;
         av_ok(avcodec_open2(codec.get(), decoder, nullptr), "force VA decode");
         auto receive = [&] {
             for (;;) {
@@ -140,21 +186,35 @@ int main(int argc, char** argv) try {
                                                  VA_EXPORT_SURFACE_READ_WRITE, &denied) == VA_STATUS_ERROR_FLAG_NOT_SUPPORTED,
                            "writable PRIME export was not refused");
                 }
-                auto composed = export_frame(display, surface, VA_EXPORT_SURFACE_COMPOSED_LAYERS);
-                const auto separate = export_frame(display, surface, VA_EXPORT_SURFACE_SEPARATE_LAYERS);
-                expect(composed.fds[0].get() != separate.fds[0].get() &&
-                       same_object(composed.fds[0].get(), separate.fds[0].get()), "exports must own independent FDs to the same object");
+                auto composed = export_frame(display, surface, VA_EXPORT_SURFACE_COMPOSED_LAYERS, nv12);
+                const auto separate = export_frame(display, surface, VA_EXPORT_SURFACE_SEPARATE_LAYERS, nv12);
+                expect(composed.desc.num_objects == separate.desc.num_objects, "export object counts disagree");
+                for (size_t i = 0; i < composed.desc.num_objects; ++i) {
+                    const auto fd = composed.fds[i].get(), other = separate.fds[i].get();
+                    expect(fd != other && same_object(fd, other), "repeated export did not duplicate the same object");
+                    expect(composed.desc.objects[i].size == separate.desc.objects[i].size, "PRIME object sizes disagree");
+                    import_gem(drm.get(), fd);
+                }
                 const auto& layer = composed.desc.layers[0];
-                expect(composed.desc.num_layers == 1 && layer.drm_format == DRM_FORMAT_YUV420 && layer.num_planes == 3 &&
-                       separate.desc.num_layers == 3, "wrong PRIME layer layouts");
-                for (size_t i = 0; i < 3; ++i) {
+                const uint32_t planes = nv12 ? 2 : 3;
+                expect(composed.desc.num_layers == 1 && layer.drm_format == (nv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_YUV420) &&
+                       layer.num_planes == planes && separate.desc.num_layers == planes &&
+                       composed.desc.width == separate.desc.width && composed.desc.height == separate.desc.height,
+                       "wrong PRIME layer layouts");
+                if (composed.desc.num_objects == 2) {
+                    expect(layer.object_index[0] != layer.object_index[1] &&
+                           !same_object(composed.fds[0].get(), composed.fds[1].get()), "split NV12 planes share an object");
+                }
+                for (size_t i = 0; i < planes; ++i) {
                     const auto& p = separate.desc.layers[i];
-                    expect(p.drm_format == DRM_FORMAT_R8 && p.num_planes == 1 && p.object_index[0] == layer.object_index[i] &&
+                    expect(p.drm_format == (nv12 && i == 1 ? DRM_FORMAT_GR88 : DRM_FORMAT_R8) &&
+                           p.num_planes == 1 && p.object_index[0] == layer.object_index[i] &&
                            p.offset[0] == layer.offset[i] && p.pitch[0] == layer.pitch[i], "PRIME plane layouts disagree");
                 }
-                import_gem(drm.get(), composed.fds[0].get());
-                auto hash = hash_planes(composed);
-                held.emplace_back(std::move(composed), std::move(hash));
+                expect(frame->width > 0 && frame->height > 0 && !(frame->width % 2) && !(frame->height % 2),
+                       "expected even visible fixture dimensions");
+                compare_pixels(composed, frame->width, frame->height, reference, row);
+                held.push_back({std::move(composed), size_t(frame->width), size_t(frame->height)});
                 av_frame_unref(frame.get()); // let FFmpeg reuse this VASurfaceID while the FD remains owned here
             }
         };
@@ -171,8 +231,11 @@ int main(int argc, char** argv) try {
         receive();
     }
     expect(held.size() == 29, "expected 29 hardware frames");
-    for (const auto& item : held) expect(hash_planes(item.first) == item.second, "retained DMA-BUF was overwritten");
-    std::cout << "DRM PRIME: 29 HAL buffers imported/re-exported as the same objects; pixels unchanged after decoder teardown.\n";
+    expect(reference.peek() == std::ifstream::traits_type::eof(), "extra frames in software reference");
+    reference.clear();
+    reference.seekg(0);
+    for (const auto& item : held) compare_pixels(item.frame, item.width, item.height, reference, row);
+    std::cout << "DRM PRIME " << argv[3] << ": all 29 retained exports match software after decoder teardown.\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "c2-prime-test: " << e.what() << '\n';

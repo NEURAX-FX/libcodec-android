@@ -145,6 +145,8 @@ struct Surface {
     bool decode_only = false;
     bool encode_hint = false;
     std::shared_ptr<EncodeSurface> raw;
+    Fd uv; // lazy NV12 export of native planar chroma; never copy Y
+    uint32_t uv_bytes = 0;
 };
 using Surfaces = std::unordered_map<VASurfaceID, Surface>;
 
@@ -175,10 +177,6 @@ EncodeLayout pixel_region(EncodeLayout layout, int x, int y, unsigned w, unsigne
         layout.planes[i].offset += (unsigned(y) >> sub) * layout.planes[i].pitch + (unsigned(x) >> chroma_x);
     }
     return layout;
-}
-
-bool compatible_image_formats(uint32_t dst, uint32_t src) {
-    return dst == src || (encode_planes(dst) == 3 && encode_planes(src) == 3);
 }
 
 class Context {
@@ -413,7 +411,7 @@ public:
         const auto& config = get(configs_, id, VA_STATUS_ERROR_INVALID_CONFIG);
         require(n, VA_STATUS_ERROR_INVALID_PARAMETER);
         const bool encode = config.encode();
-        const unsigned count = encode ? 8 : 6;
+        const unsigned count = encode ? 8 : 7;
         if (a && *n < count) {
             *n = count;
             return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
@@ -427,6 +425,7 @@ public:
         };
         if (encode) push(VASurfaceAttribPixelFormat, VA_FOURCC_NV12, true);
         push(VASurfaceAttribPixelFormat, VA_FOURCC_I420, true);
+        if (!encode) push(VASurfaceAttribPixelFormat, VA_FOURCC_NV12, true);
         if (encode) push(VASurfaceAttribPixelFormat, VA_FOURCC_YV12, true);
         push(VASurfaceAttribMemoryType,
              VA_SURFACE_ATTRIB_MEM_TYPE_VA | (encode ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 : 0), true);
@@ -489,7 +488,7 @@ public:
                 }
                 const auto id = allocate_id();
                 surfaces_.emplace(id, Surface{{w, h}, State::idle, VA_INVALID_ID, {}, pixel, decode_only,
-                                             encode_hint, std::move(raw)});
+                                             encode_hint, std::move(raw), Fd{}, 0});
                 out[i] = id;
             }
         } catch (...) {
@@ -645,9 +644,11 @@ public:
             require(s.raw.use_count() <= 1, VA_STATUS_ERROR_SURFACE_BUSY);
             c.source_state = s.state;
         } else {
-            require(same_size(c.size, s.size) && s.fourcc == VA_FOURCC_I420 && !s.raw,
+            require(same_size(c.size, s.size) && !s.raw &&
+                    (s.fourcc == VA_FOURCC_I420 || s.fourcc == VA_FOURCC_NV12),
                     VA_STATUS_ERROR_INVALID_SURFACE);
             s.frame.reset(); // previously exported FDs own their reference
+            s.uv = Fd{};
             s.owner = id;
         }
         c.target = target;
@@ -776,24 +777,46 @@ public:
         const auto& layout = frame.layout;
         const bool separate = flags & VA_EXPORT_SURFACE_SEPARATE_LAYERS;
 
-        // The backing is native YV12. Describe logical I420 in both modes
-        // by pointing to Y, Cb, Cr in that order; no planes are moved.
+        // Native YV12 can be described as I420 by reordering offsets. NV12
+        // needs new chroma storage, but can reference exactly the same Y plane.
+        const bool nv12 = s.fourcc == VA_FOURCC_NV12;
+        Fd chroma;
+        if (nv12) {
+            if (s.uv.get() < 0) {
+                if (heap_.get() < 0) heap_ = open_dma_heap("/dev/dma_heap/system");
+                s.uv = upload_packet(heap_.get(), size_t(s.size.width) * s.size.height / 2,
+                    s.uv_bytes, [&](uint8_t* dst) {
+                        layout.read(frame.fd.get(), [&](const I420View& view) {
+                            const auto& cb = view.planes[1];
+                            const auto& cr = view.planes[2];
+                            interleave_chroma(dst, s.size.width, cb.data, cb.stride,
+                                              cr.data, cr.stride, s.size);
+                        });
+                    });
+            }
+            chroma = duplicate_fd(s.uv.get());
+        }
+        const unsigned count = nv12 ? 2 : 3;
         VADRMPRIMESurfaceDescriptor desc{};
-        desc.fourcc = VA_FOURCC_I420;
+        desc.fourcc = s.fourcc;
         desc.width = layout.size.width;
         desc.height = layout.size.height;
-        desc.num_objects = 1;
-        desc.num_layers = separate ? 3 : 1;
-        for (size_t i = 0; i < layout.planes.size(); ++i) {
+        desc.num_objects = nv12 ? 2 : 1;
+        desc.num_layers = separate ? count : 1;
+        for (unsigned i = 0; i < count; ++i) {
             auto& layer = desc.layers[separate ? i : 0];
             const auto plane = separate ? 0 : i;
-            layer.drm_format = separate ? DRM_FORMAT_R8 : DRM_FORMAT_YUV420;
-            layer.num_planes = separate ? 1 : 3;
-            layer.offset[plane] = layout.planes[i].offset;
-            layer.pitch[plane] = layout.planes[i].pitch;
+            const bool uv = nv12 && i == 1;
+            layer.drm_format = separate ? (uv ? DRM_FORMAT_GR88 : DRM_FORMAT_R8)
+                                        : (nv12 ? DRM_FORMAT_NV12 : DRM_FORMAT_YUV420);
+            layer.num_planes = separate ? 1 : count;
+            layer.object_index[plane] = uv ? 1 : 0;
+            layer.offset[plane] = uv ? 0 : layout.planes[i].offset;
+            layer.pitch[plane] = uv ? s.size.width : layout.planes[i].pitch;
         }
         auto fd = duplicate_fd(frame.fd.get());
         desc.objects[0] = {fd.release(), layout.bytes, DRM_FORMAT_MOD_LINEAR};
+        if (nv12) desc.objects[1] = {chroma.release(), s.uv_bytes, DRM_FORMAT_MOD_LINEAR};
         *static_cast<VADRMPRIMESurfaceDescriptor*>(out) = desc;
         return VA_STATUS_SUCCESS;
     }
@@ -834,8 +857,10 @@ public:
     VAStatus derive_image(VASurfaceID id, VAImage* out) {
         auto& s = surface(id);
         require(out, VA_STATUS_ERROR_INVALID_PARAMETER);
-        require(s.state == State::idle && !s.decode_only &&
-                (s.raw || s.encode_hint || s.fourcc != VA_FOURCC_I420), VA_STATUS_ERROR_OPERATION_FAILED);
+        // FFmpeg probes fresh decode pools with vaDeriveImage before the first
+        // picture. A pixel format alone does not make an idle surface writable.
+        require(s.state == State::idle && !s.decode_only && (s.raw || s.encode_hint),
+                VA_STATUS_ERROR_OPERATION_FAILED);
         const auto& raw = raw_surface(s);
         require(s.raw.use_count() == 1, VA_STATUS_ERROR_SURFACE_BUSY);
         *out = add_image(raw.layout, s.raw);
@@ -852,7 +877,6 @@ public:
         require(s.frame || s.raw, VA_STATUS_ERROR_INVALID_SURFACE);
         const auto source = s.frame ? decoded_pixels(s.frame->layout) : s.raw->layout;
         auto cropped = pixel_region(source, x, y, w, h);
-        require(compatible_image_formats(image.format.fourcc, cropped.fourcc), VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
         const int fd = s.frame ? s.frame->fd.get() : s.raw->fd.get();
         if (!s.frame) wait_encode_input(fd);
         CpuView map(fd, source.bytes, false);
@@ -870,7 +894,6 @@ public:
         require(!b.raw && !s.decode_only && s.state == State::idle, VA_STATUS_ERROR_INVALID_SURFACE);
         require(!b.mapped && s.raw.use_count() <= 1, VA_STATUS_ERROR_SURFACE_BUSY);
         auto src = pixel_region(image_pixels(image), sx, sy, sw, sh);
-        require(compatible_image_formats(s.fourcc, src.fourcc), VA_STATUS_ERROR_INVALID_IMAGE_FORMAT);
         auto& pixels = raw_surface(s);
         require(pixels.writable, VA_STATUS_ERROR_INVALID_SURFACE);
         auto dst = pixel_region(pixels.layout, dx, dy, dw, dh);
