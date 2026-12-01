@@ -111,6 +111,13 @@ void compare_pixels(const Export& frame, size_t width, size_t height, std::ifstr
     }
 }
 
+struct Probe {
+    VASurfaceAttrib pixel{};
+    VASurfaceID surface = VA_INVALID_ID;
+    c2::Fd backing;
+    bool replaced = false;
+};
+
 AVPixelFormat request_format(AVCodecContext* codec, const AVPixelFormat* choices) {
     for (; *choices != AV_PIX_FMT_NONE; ++choices) {
         if (*choices != AV_PIX_FMT_VAAPI) continue;
@@ -118,7 +125,8 @@ AVPixelFormat request_format(AVCodecContext* codec, const AVPixelFormat* choices
         if (avcodec_get_hw_frames_parameters(codec, codec->hw_device_ctx, *choices, &frames) < 0)
             return AV_PIX_FMT_NONE;
         auto* ctx = reinterpret_cast<AVHWFramesContext*>(frames->data);
-        auto* pixel = static_cast<VASurfaceAttrib*>(codec->opaque);
+        auto& probe = *static_cast<Probe*>(codec->opaque);
+        auto* pixel = &probe.pixel;
         ctx->sw_format = pixel->value.value.i == VA_FOURCC_NV12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
         // get_hw_frames_parameters also sets a VA pixel-format attribute.
         // Changing sw_format alone leaves the decoder's I420 request in place.
@@ -126,6 +134,28 @@ AVPixelFormat request_format(AVCodecContext* codec, const AVPixelFormat* choices
         va->attributes = pixel;
         va->nb_attributes = 1;
         if (av_hwframe_ctx_init(frames) < 0) {
+            av_buffer_unref(&frames);
+            return AV_PIX_FMT_NONE;
+        }
+        // Export a pool surface before decoding, then return it to the pool.
+        // Hold the FD across replacement and decoder destruction.
+        AvRef<AVFrame, av_frame_free> idle(av_frame_alloc());
+        if (!idle || av_hwframe_get_buffer(frames, idle.get(), 0) < 0) {
+            av_buffer_unref(&frames);
+            return AV_PIX_FMT_NONE;
+        }
+        probe.surface = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(idle->data[3]));
+        const auto display = static_cast<AVVAAPIDeviceContext*>(ctx->device_ctx->hwctx)->display;
+        try {
+            const bool nv12 = ctx->sw_format == AV_PIX_FMT_NV12;
+            auto first = export_frame(display, probe.surface, VA_EXPORT_SURFACE_SEPARATE_LAYERS, nv12);
+            auto second = export_frame(display, probe.surface, VA_EXPORT_SURFACE_COMPOSED_LAYERS, nv12);
+            expect(first.desc.num_layers == (nv12 ? 2u : 3u) && second.desc.num_layers == 1 &&
+                   first.fds[0].get() != second.fds[0].get() && same_object(first.fds[0].get(), second.fds[0].get()),
+                   "idle surface exports do not share backing");
+            probe.backing = std::move(first.fds[0]);
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << '\n';
             av_buffer_unref(&frames);
             return AV_PIX_FMT_NONE;
         }
@@ -141,7 +171,8 @@ int main(int argc, char** argv) try {
     expect(argc == 5, "usage: c2-prime-test input.mp4 render-node i420|nv12 reference.yuv");
     const bool nv12 = std::strcmp(argv[3], "nv12") == 0;
     expect(nv12 || std::strcmp(argv[3], "i420") == 0, "unknown requested format");
-    VASurfaceAttrib pixel{};
+    Probe probe;
+    auto& pixel = probe.pixel;
     pixel.type = VASurfaceAttribPixelFormat;
     pixel.flags = VA_SURFACE_ATTRIB_SETTABLE;
     pixel.value.type = VAGenericValueTypeInteger;
@@ -169,7 +200,7 @@ int main(int argc, char** argv) try {
         const auto* hw = reinterpret_cast<const AVHWDeviceContext*>(codec->hw_device_ctx->data);
         const auto display = static_cast<const AVVAAPIDeviceContext*>(hw->hwctx)->display;
         codec->thread_count = 1;
-        codec->opaque = &pixel;
+        codec->opaque = &probe;
         codec->get_format = request_format;
         av_ok(avcodec_open2(codec.get(), decoder, nullptr), "force VA decode");
         auto receive = [&] {
@@ -179,14 +210,17 @@ int main(int argc, char** argv) try {
                 av_ok(ret, "receive VA frame");
                 expect(frame->format == AV_PIX_FMT_VAAPI, "decoder returned a software frame");
                 const auto surface = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame->data[3]));
-                va_ok(vaSyncSurface(display, surface), "sync VA surface before export");
+                auto composed = export_frame(display, surface, VA_EXPORT_SURFACE_COMPOSED_LAYERS, nv12);
                 if (held.empty()) {
                     VADRMPRIMESurfaceDescriptor denied{};
                     expect(vaExportSurfaceHandle(display, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                                                  VA_EXPORT_SURFACE_READ_WRITE, &denied) == VA_STATUS_ERROR_FLAG_NOT_SUPPORTED,
                            "writable PRIME export was not refused");
                 }
-                auto composed = export_frame(display, surface, VA_EXPORT_SURFACE_COMPOSED_LAYERS, nv12);
+                if (surface == probe.surface) {
+                    expect(!same_object(probe.backing.get(), composed.fds[0].get()), "decoder exported stale idle backing");
+                    probe.replaced = true;
+                }
                 const auto separate = export_frame(display, surface, VA_EXPORT_SURFACE_SEPARATE_LAYERS, nv12);
                 expect(composed.desc.num_objects == separate.desc.num_objects, "export object counts disagree");
                 for (size_t i = 0; i < composed.desc.num_objects; ++i) {
@@ -230,6 +264,8 @@ int main(int argc, char** argv) try {
         av_ok(avcodec_send_packet(codec.get(), nullptr), "drain AVC decoder");
         receive();
     }
+    expect(probe.replaced, "probed surface was not reused for decoding");
+    import_gem(drm.get(), probe.backing.get());
     expect(held.size() == 29, "expected 29 hardware frames");
     expect(reference.peek() == std::ifstream::traits_type::eof(), "extra frames in software reference");
     reference.clear();

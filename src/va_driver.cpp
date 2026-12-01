@@ -54,7 +54,7 @@ bool supported(VAProfile profile) {
 }
 
 bool valid_size(unsigned w, unsigned h) {
-    return w >= min_dim && w <= max_width && h >= min_dim && h <= max_height && !((w | h) & 1);
+    return w && h && w <= max_width && h <= max_height && !((w | h) & 1);
 }
 
 bool same_size(PictureSize a, PictureSize b) { return a.width == b.width && a.height == b.height; }
@@ -144,6 +144,7 @@ struct Surface {
     uint32_t fourcc = VA_FOURCC_I420;
     bool decode_only = false;
     bool encode_hint = false;
+    bool imported = false;
     std::shared_ptr<EncodeSurface> raw;
     Fd uv; // lazy NV12 export of native planar chroma; never copy Y
     uint32_t uv_bytes = 0;
@@ -411,7 +412,7 @@ public:
         const auto& config = get(configs_, id, VA_STATUS_ERROR_INVALID_CONFIG);
         require(n, VA_STATUS_ERROR_INVALID_PARAMETER);
         const bool encode = config.encode();
-        const unsigned count = encode ? 8 : 7;
+        const unsigned count = encode ? 8 : (force_nv12_ ? 6 : 7);
         if (a && *n < count) {
             *n = count;
             return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
@@ -423,9 +424,8 @@ public:
                   {VAGenericValueTypeInteger, {value}}};
             ++a;
         };
-        if (encode) push(VASurfaceAttribPixelFormat, VA_FOURCC_NV12, true);
-        push(VASurfaceAttribPixelFormat, VA_FOURCC_I420, true);
-        if (!encode) push(VASurfaceAttribPixelFormat, VA_FOURCC_NV12, true);
+        push(VASurfaceAttribPixelFormat, VA_FOURCC_NV12, true);
+        if (encode || !force_nv12_) push(VASurfaceAttribPixelFormat, VA_FOURCC_I420, true);
         if (encode) push(VASurfaceAttribPixelFormat, VA_FOURCC_YV12, true);
         push(VASurfaceAttribMemoryType,
              VA_SURFACE_ATTRIB_MEM_TYPE_VA | (encode ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 : 0), true);
@@ -480,7 +480,7 @@ public:
         unsigned i = 0;
         try {
             for (; i < n; ++i) {
-                auto pixel = fourcc ? fourcc : VA_FOURCC_I420;
+                auto pixel = fourcc ? fourcc : (encode_hint ? VA_FOURCC_I420 : VA_FOURCC_NV12);
                 std::shared_ptr<EncodeSurface> raw;
                 if (imported) {
                     raw = std::make_shared<EncodeSurface>(import_encode_surface({w, h}, fourcc, external[i]));
@@ -488,7 +488,7 @@ public:
                 }
                 const auto id = allocate_id();
                 surfaces_.emplace(id, Surface{{w, h}, State::idle, VA_INVALID_ID, {}, pixel, decode_only,
-                                             encode_hint, std::move(raw), Fd{}, 0});
+                                             encode_hint, imported, std::move(raw), Fd{}, 0});
                 out[i] = id;
             }
         } catch (...) {
@@ -516,7 +516,8 @@ public:
         const auto cfg = get(configs_, config, VA_STATUS_ERROR_INVALID_CONFIG);
         require(flag == VA_PROGRESSIVE, VA_STATUS_ERROR_FLAG_NOT_SUPPORTED);
         require(valid_size(w, h) && (cfg.encode() ? (unsigned(w) >= enc_min_width && unsigned(h) >= enc_min_height) :
-                (cfg.profile == VAProfileHEVCMain || !((w | h) & 15))), VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
+                (unsigned(w) >= min_dim && unsigned(h) >= min_dim && (cfg.profile == VAProfileHEVCMain || !((w | h) & 15)))),
+                VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
         require(out && n >= 0 && (!n || targets), VA_STATUS_ERROR_INVALID_PARAMETER);
         const PictureSize size{static_cast<unsigned>(w), static_cast<unsigned>(h)};
         for (int i = 0; i < n; ++i) require(same_size(surface(targets[i]).size, size), VA_STATUS_ERROR_INVALID_SURFACE);
@@ -644,9 +645,11 @@ public:
             require(s.raw.use_count() <= 1, VA_STATUS_ERROR_SURFACE_BUSY);
             c.source_state = s.state;
         } else {
-            require(same_size(c.size, s.size) && !s.raw &&
+            require(same_size(c.size, s.size) && !s.imported &&
                     (s.fourcc == VA_FOURCC_I420 || s.fourcc == VA_FOURCC_NV12),
                     VA_STATUS_ERROR_INVALID_SURFACE);
+            require(s.raw.use_count() <= 1, VA_STATUS_ERROR_SURFACE_BUSY);
+            s.raw.reset(); // drop idle backing, not the caller's exported DMA-BUF references
             s.frame.reset(); // previously exported FDs own their reference
             s.uv = Fd{};
             s.owner = id;
@@ -761,10 +764,14 @@ public:
         require((flags & access) && !(flags & ~(access | layers)) && (flags & layers) != layers,
                 VA_STATUS_ERROR_FLAG_NOT_SUPPORTED);
         auto& s = surface(id);
+        // Some clients export before syncing. A queued Codec2 picture has no
+        // exportable backing until its completion callback supplies the frame.
+        if (s.state == State::queued && (flags & access) == VA_EXPORT_SURFACE_READ_ONLY) sync(id);
         require(s.state != State::collecting && s.state != State::queued, VA_STATUS_ERROR_SURFACE_BUSY);
         require(s.state != State::failed, VA_STATUS_ERROR_INVALID_SURFACE);
         if (!s.frame) {
-            require(!s.decode_only && (s.raw || (flags & VA_EXPORT_SURFACE_WRITE_ONLY)), VA_STATUS_ERROR_INVALID_SURFACE);
+            require(!s.decode_only || (flags & access) == VA_EXPORT_SURFACE_READ_ONLY,
+                    VA_STATUS_ERROR_FLAG_NOT_SUPPORTED);
             auto& pixels = raw_surface(s);
             require(!(flags & VA_EXPORT_SURFACE_WRITE_ONLY) || pixels.writable, VA_STATUS_ERROR_FLAG_NOT_SUPPORTED);
             require(s.raw.use_count() == 1, VA_STATUS_ERROR_SURFACE_BUSY);
@@ -779,7 +786,7 @@ public:
 
         // Native YV12 can be described as I420 by reordering offsets. NV12
         // needs new chroma storage, but can reference exactly the same Y plane.
-        const bool nv12 = s.fourcc == VA_FOURCC_NV12;
+        const bool nv12 = force_nv12_ || s.fourcc == VA_FOURCC_NV12;
         Fd chroma;
         if (nv12) {
             if (s.uv.get() < 0) {
@@ -798,7 +805,7 @@ public:
         }
         const unsigned count = nv12 ? 2 : 3;
         VADRMPRIMESurfaceDescriptor desc{};
-        desc.fourcc = s.fourcc;
+        desc.fourcc = nv12 ? VA_FOURCC_NV12 : VA_FOURCC_I420;
         desc.width = layout.size.width;
         desc.height = layout.size.height;
         desc.num_objects = nv12 ? 2 : 1;
@@ -988,6 +995,7 @@ private:
         return id;
     }
 
+    const bool force_nv12_ = g_strcmp0(g_getenv("CODEC2_FORCE_NV12"), "1") == 0;
     VAGenericID next_id_ = 1;
     size_t decode_contexts_ = 0;
     Fd heap_;

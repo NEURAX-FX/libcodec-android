@@ -122,9 +122,13 @@ VA-API 不声明 AV1 编解码。原版 [FFmpeg 的 AV1 VA 后端](https://githu
 
 #### DRM PRIME 解码面导出
 
-应用先调用 `vaSyncSurface`，再用 `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` 和 `VA_EXPORT_SURFACE_READ_ONLY` 导出。未指定像素格式或明确请求 I420 时，驱动用 Y、U、V 的 offset 和 pitch 引用原始线性 YV12 DMA-BUF，不复制像素。
+应用先调用 `vaSyncSurface`，再用 `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` 和 `VA_EXPORT_SURFACE_READ_ONLY` 导出。解码配置优先列出 NV12；未指定像素格式的普通解码面默认导出 NV12。要走全帧零拷贝，在 `vaCreateSurfaces` 时明确指定 `VASurfaceAttribPixelFormat = VA_FOURCC_I420`，驱动即可用 Y、U、V 的 offset 和 pitch 引用原始线性 YV12 DMA-BUF。
 
-只接受 NV12 的应用应在 `vaCreateSurfaces` 时指定 `VASurfaceAttribPixelFormat = VA_FOURCC_NV12`。对于本机的 YV12 解码帧，驱动保留原始 Y 平面，首次导出时仅把 U、V 交错写入第二块 DMA-BUF；同一帧再次导出不会重复转换。composed 模式给出一个 `DRM_FORMAT_NV12` 图层，separate 模式给出 `R8` 和 `GR88` 两层。导入时按每个平面的 `object_index`、offset 和 pitch 取数据，不要假设 Y 和 UV 共享 FD。每次导出的 FD 均由调用方关闭；只读是调用约定，不是 FD 的访问控制。
+尚未解码的 VA 面也支持只读导出：首次导出才分配线性 DMA-BUF，同一面重复导出返回指向同一缓冲的独立 FD。后续解码替换该面的存储；旧 FD 在调用方关闭前仍然有效，但不会随解码更新。对已提交的图片先导出再同步时，驱动等待 Codec2 返回真正的解码帧，不返回空缓冲。
+
+NV12 导出保留原始 Y 平面，首次导出时仅把 U、V 交错写入第二块 DMA-BUF；同一帧再次导出不会重复转换。composed 模式给出一个 `DRM_FORMAT_NV12` 图层，separate 模式给出 `R8` 和 `GR88` 两层。导入时按每个平面的 `object_index`、offset 和 pitch 取数据，不要假设 Y 和 UV 共享 FD。每次导出的 FD 均由调用方关闭；只读是调用约定，不是 FD 的访问控制。
+
+`CODEC2_FORCE_NV12=1` 是进程级兼容开关：驱动初始化时读取，只对解码配置列出 NV12，并对已解码帧强制导出真实的 NV12，即使应用请求了 I420。适用于只按 NV12 导入 PRIME 帧的渲染器；不要在全局启用，否则需要 I420 的下游也会收到 NV12。不设置该变量不会覆盖显式 I420 请求，编码面不受影响。
 
 FFmpeg 可在上面的命令中加 `-init_hw_device drm=prime:/dev/dri/renderD128 -filter_hw_device prime`，并把过滤链换成 `hwmap=mode=read+direct,format=drm_prime`，把帧交给支持 DRM PRIME 的下游。如需只读 CPU 像素，在后面接 `,hwmap=mode=read+direct,format=yuv420p` 可直接映射该 DMA-BUF，不必先 `hwdownload`；写文件或软件编码仍会读取像素。
 
