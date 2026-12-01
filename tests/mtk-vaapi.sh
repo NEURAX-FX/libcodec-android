@@ -20,6 +20,15 @@ prime_decode() {
 ffmpeg -nostdin -v error -f lavfi -i 'testsrc2=size=162x106:rate=24' -frames:v 29 \
     -c:v libx264 -threads:v 1 -profile:v high -x264-params 'bframes=3:keyint=12:min-keyint=12:scenecut=0:slices=2' \
     -pix_fmt yuv420p "$work/avc.mp4"
+# Drop the VA frames without syncing, mapping or downloading them. FFmpeg can
+# then recycle a surface ID while its previous Codec2 work is still queued.
+LIBVA_DRIVER_NAME=codec2 LIBVA_DRIVERS_PATH="$driver_path" timeout 45s \
+    ffmpeg -nostdin -v error -xerror -threads:v 1 -hwaccel vaapi -hwaccel_device "$render" \
+    -hwaccel_output_format vaapi -i "$work/avc.mp4" -pix_fmt +vaapi -c:v wrapped_avframe -f null - \
+    -progress "$work/discard.progress"
+awk -F= '/^frame=/{frames=$2} /^progress=end$/{done=1} END {exit !(done && frames == 29)}' \
+    "$work/discard.progress"
+printf '%s\n' 'H.264 High: all 29 hardware frames can be discarded without syncing surfaces.'
 ffmpeg -nostdin -v error -xerror -threads:v 1 -i "$work/avc.mp4" -fps_mode passthrough \
     -c:v rawvideo -threads:v 1 -pix_fmt yuv420p -f rawvideo "$work/reference.yuv"
 # hwdownload fails on software frames; -xerror fails the run on decode errors.

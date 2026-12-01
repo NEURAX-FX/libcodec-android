@@ -637,9 +637,10 @@ public:
         auto& c = context(id);
         auto& s = surface(target);
         c.check();
-        if (c.encoder && s.state == State::queued) sync(target);
-        require(c.target == VA_INVALID_ID && s.state != State::collecting && s.state != State::queued,
-                VA_STATUS_ERROR_SURFACE_BUSY);
+        require(c.target == VA_INVALID_ID && s.state != State::collecting, VA_STATUS_ERROR_SURFACE_BUSY);
+        // A player can discard a frame without ever syncing or exporting it.
+        // Finish its pending work before reusing the ID for another picture.
+        if (s.state == State::queued) sync(target);
         if (c.encoder) {
             require(s.state != State::failed && (s.raw || s.frame), VA_STATUS_ERROR_INVALID_SURFACE);
             require(s.raw.use_count() <= 1, VA_STATUS_ERROR_SURFACE_BUSY);
